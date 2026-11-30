@@ -373,7 +373,13 @@
     const footer = el("div", "footer");
     const summarize = button("요약", "ghost");
     summarize.addEventListener("click", showSummary);
-    footer.append(summarize);
+    const copyTranscript = button("자막복사", "ghost");
+    const transcriptText = lines.join("\n");
+    copyTranscript.addEventListener("click", async () => {
+      const copied = await copyText(transcriptText);
+      if (copied) alert("복사가 성공했습니다.");
+    });
+    footer.append(summarize, copyTranscript);
     refs.body.append(section, meta, footer);
   }
 
