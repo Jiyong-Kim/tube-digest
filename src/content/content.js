@@ -18,14 +18,17 @@
   let cssText = "";
   let mounting = null;
   let hostGeneration = 0;
+  const CONTEXT_MESSAGE = "확장 프로그램이 업데이트되었습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.";
+  let contextGone = false;
+  let remountTimer = 0;
+  let shownSummary = null;
 
   boot();
   document.addEventListener("yt-navigate-finish", boot);
   window.addEventListener("popstate", boot);
 
-  let remountTimer = 0;
   const observer = new MutationObserver(() => {
-    if (!isWatchPage() || document.getElementById("tube-digest-host")) return;
+    if (contextGone || !isWatchPage() || document.getElementById("tube-digest-host")) return;
     clearTimeout(remountTimer);
     remountTimer = setTimeout(boot, 250);
   });
@@ -34,12 +37,48 @@
   const themeObserver = new MutationObserver(applyTheme);
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["dark"] });
 
-  chrome.storage.onChanged.addListener((changes, area) => {
+  chrome.storage.onChanged.addListener(onApiKeyChanged);
+
+  function onApiKeyChanged(changes, area) {
+    if (!extensionAlive()) {
+      noteContextGone();
+      return;
+    }
     if (area !== "local" || !changes.openrouterApiKey || !refs) return;
     if (!changes.openrouterApiKey.newValue) renderMissingKey();
-  });
+  }
+
+  function extensionAlive() {
+    try {
+      return Boolean(chrome.runtime?.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function isContextError(error) {
+    const message = error instanceof Error ? error.message : String(error || "");
+    return /extension context invalidated/i.test(message);
+  }
+
+  function noteContextGone() {
+    if (contextGone) return;
+    contextGone = true;
+    observer.disconnect();
+    themeObserver.disconnect();
+    clearTimeout(remountTimer);
+    document.removeEventListener("yt-navigate-finish", boot);
+    window.removeEventListener("popstate", boot);
+    try {
+      chrome.storage.onChanged.removeListener(onApiKeyChanged);
+    } catch {
+      // 컨텍스트가 이미 사라진 상태입니다.
+    }
+    if (refs) renderContextGone();
+  }
 
   async function boot() {
+    if (contextGone) return;
     if (!isWatchPage()) {
       if (host) host.hidden = true;
       mountedVideoId = "";
@@ -59,6 +98,7 @@
     }
 
     mountedVideoId = videoId;
+    shownSummary = null;
     runId += 1;
     collapsed = false;
     refs.body.hidden = false;
@@ -173,12 +213,26 @@
     if (!refs) return;
     refs.body.replaceChildren();
     const lead = el("p", "lead");
-    lead.textContent = "자막을 읽어 3줄 요약, 주요 키워드, 타임스탬프별 핵심을 만듭니다.";
+    lead.textContent = "자막을 읽어 아티클 형식의 요약과 주요 키워드를 만듭니다.";
     const actions = el("div", "actions");
-    const summarize = button("요약하기", "primary");
+    const summarize = button("요약", "primary");
     summarize.addEventListener("click", onSummarize);
-    actions.append(summarize);
+    const transcript = button("자막", "ghost");
+    transcript.addEventListener("click", onShowTranscript);
+    actions.append(summarize, transcript);
     refs.body.append(lead, actions);
+  }
+
+  function renderContextGone() {
+    if (!refs) return;
+    refs.body.replaceChildren();
+    const message = el("p", "error");
+    message.textContent = CONTEXT_MESSAGE;
+    const actions = el("div", "actions");
+    const refresh = button("페이지 새로고침", "primary");
+    refresh.addEventListener("click", () => location.reload());
+    actions.append(refresh);
+    refs.body.append(message, actions);
   }
 
   function renderMissingKey() {
@@ -205,17 +259,17 @@
     refs.body.append(status);
   }
 
-  function renderError(message) {
+  function renderError(message, retry = onSummarize) {
     if (!refs) return;
     refs.body.replaceChildren();
     const text = el("p", "error");
     text.textContent = message;
     const actions = el("div", "actions");
-    const retry = button("다시 시도", "primary");
-    retry.addEventListener("click", onSummarize);
+    const retryButton = button("다시 시도", "primary");
+    retryButton.addEventListener("click", retry);
     const open = button("설정", "ghost");
     open.addEventListener("click", openOptions);
-    actions.append(retry, open);
+    actions.append(retryButton, open);
     refs.body.append(text, actions);
   }
 
@@ -224,15 +278,15 @@
     const videoId = getVideoId();
     if (!videoId) return;
 
-    const keyReady = await hasKey();
-    if (myRun !== runId) return;
-    if (!keyReady) {
-      renderMissingKey();
-      return;
-    }
-
-    renderLoading("자막을 가져오는 중…");
     try {
+      const keyReady = await hasKey();
+      if (myRun !== runId) return;
+      if (!keyReady) {
+        renderMissingKey();
+        return;
+      }
+
+      renderLoading("자막을 가져오는 중…");
       const collected = await globalThis.TubeDigestTranscript.collectTranscript();
       if (stale(myRun, videoId)) return;
 
@@ -254,24 +308,98 @@
       renderResult(result, false);
     } catch (error) {
       if (stale(myRun, videoId)) return;
+      if (isContextError(error) || error?.message === CONTEXT_MESSAGE) {
+        noteContextGone();
+        return;
+      }
       renderError(error instanceof Error ? error.message : "요약에 실패했습니다.");
     }
   }
 
+  async function onShowTranscript() {
+    const myRun = ++runId;
+    const videoId = getVideoId();
+    if (!videoId) return;
+
+    try {
+      renderLoading("자막을 가져오는 중…");
+      const collected = await globalThis.TubeDigestTranscript.collectTranscript();
+      if (stale(myRun, videoId)) return;
+      renderTranscript(collected);
+    } catch (error) {
+      if (stale(myRun, videoId)) return;
+      if (isContextError(error) || error?.message === CONTEXT_MESSAGE) {
+        noteContextGone();
+        return;
+      }
+      renderError(error instanceof Error ? error.message : "자막을 가져오지 못했습니다.", onShowTranscript);
+    }
+  }
+
+  function renderTranscript(collected) {
+    if (!refs) return;
+    refs.body.replaceChildren();
+    refs.videoTitle.textContent = collected.title || readTitle();
+
+    const section = el("section", "section");
+    const title = el("h3");
+    title.textContent = "자막";
+    const list = el("div", "script");
+    const lines = String(collected.script || collected.transcript || "")
+      .split(/\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    for (const line of lines) {
+      const match = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+      const row = el("div", "script-line");
+      const time = el("span", "script-time");
+      const text = el("span", "script-text");
+      time.textContent = match ? match[1] : "";
+      text.textContent = match ? match[2] : line;
+      row.append(time, text);
+      list.append(row);
+    }
+
+    section.append(title, list);
+
+    const meta = el("p", "meta");
+    const bits = [];
+    if (collected.language) bits.push(`자막 ${collected.language}`);
+    if (SOURCE_LABEL[collected.source]) bits.push(SOURCE_LABEL[collected.source]);
+    if (collected.cueCount) bits.push(`${collected.cueCount}개 구간`);
+    meta.textContent = bits.join(" · ");
+
+    const footer = el("div", "footer");
+    const summarize = button("요약", "ghost");
+    summarize.addEventListener("click", showSummary);
+    footer.append(summarize);
+    refs.body.append(section, meta, footer);
+  }
+
+  function showSummary() {
+    const videoId = getVideoId();
+    if (shownSummary && shownSummary.result.videoId === videoId) {
+      renderResult(shownSummary.result, shownSummary.fromCache);
+      return;
+    }
+    onSummarize();
+  }
+
   function renderResult(result, fromCache) {
     if (!refs) return;
+    shownSummary = { result, fromCache };
     refs.body.replaceChildren();
     refs.videoTitle.textContent = result.title || readTitle();
 
     const parsed = parseSummary(result.markdown);
-    if (!parsed.summary && !parsed.keywords && !parsed.timeline) {
+    if (!parsed.summary && !parsed.keywords) {
       const plain = el("pre", "plain");
       plain.textContent = result.markdown.slice(0, 8000);
       refs.body.append(plain);
     } else {
       if (parsed.summary) refs.body.append(renderSummary(parsed.summary));
       if (parsed.keywords) refs.body.append(renderKeywords(parsed.keywords));
-      if (parsed.timeline) refs.body.append(renderTimeline(parsed.timeline));
     }
 
     if (result.truncated) {
@@ -291,6 +419,8 @@
     const footer = el("div", "footer");
     const again = button(fromCache ? "다시 요약" : "새로 요약", "ghost");
     again.addEventListener("click", onSummarize);
+    const transcript = button("자막", "ghost");
+    transcript.addEventListener("click", onShowTranscript);
     const copy = button("복사", "ghost");
     copy.addEventListener("click", async () => {
       const copied = await copyText(result.markdown);
@@ -299,21 +429,21 @@
         copy.textContent = "복사";
       }, 1400);
     });
-    footer.append(again, copy);
+    footer.append(again, transcript, copy);
     refs.body.append(meta, footer);
   }
 
   function renderSummary(text) {
     const section = el("section", "section");
     const title = el("h3");
-    title.textContent = "3줄 요약";
-    const list = document.createElement("ol");
-    for (const line of bullets(text).slice(0, 3)) {
-      const item = document.createElement("li");
-      item.textContent = line;
-      list.append(item);
+    title.textContent = "요약";
+    const article = el("div", "article");
+    for (const paragraph of paragraphs(text)) {
+      const body = el("p");
+      body.textContent = paragraph;
+      article.append(body);
     }
-    section.append(title, list);
+    section.append(title, article);
     return section;
   }
 
@@ -331,33 +461,6 @@
     return section;
   }
 
-  function renderTimeline(text) {
-    const section = el("section", "section");
-    const title = el("h3");
-    title.textContent = "타임스탬프별 핵심";
-    const list = el("div", "timeline");
-    const items = timeline(text);
-    if (!items.length) {
-      const plain = el("p", "lead");
-      plain.textContent = text;
-      section.append(title, plain);
-      return section;
-    }
-
-    for (const item of items) {
-      const row = el("div", "row");
-      const time = button(item.time, "time");
-      time.title = "이 시점으로 이동";
-      time.addEventListener("click", () => seekTo(item.time));
-      const body = el("span");
-      body.textContent = item.text;
-      row.append(time, body);
-      list.append(row);
-    }
-    section.append(title, list);
-    return section;
-  }
-
   async function restoreCache(videoId) {
     renderIdle();
     try {
@@ -366,7 +469,11 @@
       const hit = cache[videoId];
       if (!hit || mountedVideoId !== videoId) return;
       renderResult(hit, true);
-    } catch {
+    } catch (error) {
+      if (isContextError(error)) {
+        noteContextGone();
+        return;
+      }
       renderIdle();
     }
   }
@@ -378,73 +485,73 @@
       cache[videoId] = result;
       const entries = Object.entries(cache).slice(-15);
       await chrome.storage.session.set({ [CACHE_KEY]: Object.fromEntries(entries) });
-    } catch {
-      // 세션 저장이 없어도 화면 요약은 유지합니다.
+    } catch (error) {
+      if (isContextError(error)) noteContextGone();
     }
   }
 
   function requestSummary(collected) {
-    return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage(
-        {
-          type: "SUMMARIZE",
-          payload: {
-            title: collected.title,
-            language: collected.language,
-            transcript: collected.transcript,
-            truncated: collected.truncated,
-          },
-        },
-        (response) => {
-          if (chrome.runtime.lastError) {
-            reject(new Error(chrome.runtime.lastError.message));
-            return;
-          }
-          if (!response?.ok) {
-            reject(new Error(response?.error || "요약에 실패했습니다."));
-            return;
-          }
-          resolve(response);
-        },
-      );
+    return sendRuntimeMessage({
+      type: "SUMMARIZE",
+      payload: {
+        title: collected.title,
+        language: collected.language,
+        transcript: collected.transcript,
+        truncated: collected.truncated,
+      },
+    }).then((response) => {
+      if (!response?.ok) {
+        throw new Error(response?.error || "요약에 실패했습니다.");
+      }
+      return response;
     });
   }
 
-  function hasKey() {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: "HAS_KEY" }, (response) => {
-        if (chrome.runtime.lastError) {
-          resolve(false);
-          return;
-        }
-        resolve(Boolean(response?.hasKey));
-      });
-    });
+  async function hasKey() {
+    const response = await sendRuntimeMessage({ type: "HAS_KEY" });
+    return Boolean(response?.hasKey);
   }
 
   function openOptions() {
-    chrome.runtime.sendMessage({ type: "OPEN_OPTIONS" });
+    sendRuntimeMessage({ type: "OPEN_OPTIONS" }).catch((error) => {
+      if (isContextError(error) || error?.message === CONTEXT_MESSAGE) noteContextGone();
+    });
   }
 
-  function seekTo(timestamp) {
-    const video = document.querySelector("video");
-    if (!(video instanceof HTMLVideoElement)) return;
-    video.currentTime = parseTimestamp(timestamp) / 1000;
-    video.play().catch(() => {});
+  function sendRuntimeMessage(message) {
+    if (!extensionAlive()) {
+      noteContextGone();
+      return Promise.reject(new Error(CONTEXT_MESSAGE));
+    }
+
+    let pending;
+    try {
+      pending = chrome.runtime.sendMessage(message);
+    } catch (error) {
+      if (isContextError(error)) noteContextGone();
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+
+    return Promise.resolve(pending).catch((error) => {
+      if (isContextError(error)) {
+        noteContextGone();
+        throw new Error(CONTEXT_MESSAGE);
+      }
+      throw error instanceof Error ? error : new Error(String(error));
+    });
   }
 
   function parseSummary(markdown) {
-    const sections = { summary: "", keywords: "", timeline: "" };
+    const sections = { summary: "", keywords: "" };
     let current = "";
-    const buffers = { summary: [], keywords: [], timeline: [] };
+    const buffers = { summary: [], keywords: [] };
 
     for (const line of String(markdown || "").split(/\r?\n/)) {
       const heading = line.match(/^##\s+(.+?)\s*$/);
       if (heading) {
         const title = heading[1];
-        if (title.includes("3줄")) current = "summary";
-        else if (title.includes("키워드")) current = "keywords";
-        else if (title.includes("타임") || title.includes("시간")) current = "timeline";
+        if (title.includes("키워드")) current = "keywords";
+        else if (title.includes("요약")) current = "summary";
         else current = "";
         continue;
       }
@@ -453,14 +560,19 @@
 
     sections.summary = buffers.summary.join("\n").trim();
     sections.keywords = buffers.keywords.join("\n").trim();
-    sections.timeline = buffers.timeline.join("\n").trim();
     return sections;
   }
 
-  function bullets(text) {
-    return text
-      .split(/\n+/)
-      .map((line) => line.replace(/^[-*•\d.\)\s]+/, "").trim())
+  function paragraphs(text) {
+    const normalized = String(text || "").replace(/\r\n/g, "\n").trim();
+    const chunks = normalized.includes("\n\n") ? normalized.split(/\n{2,}/) : normalized.split(/\n+/);
+    return chunks
+      .map((block) =>
+        block
+          .replace(/^[-*•]\s+/gm, "")
+          .replace(/\s*\n\s*/g, " ")
+          .trim(),
+      )
       .filter(Boolean);
   }
 
@@ -470,36 +582,12 @@
       .split(/[,，、\n]/)
       .map((item) => item.replace(/^[-•]\s*/, "").trim())
       .filter(Boolean)
-      .slice(0, 12);
-  }
-
-  function timeline(text) {
-    const items = [];
-    for (const line of text.split(/\n+/)) {
-      const match = line.match(/^-?\s*\**\s*(\d{1,2}:\d{2}(?::\d{2})?)\**\s*[:\-–]?\s*(.+)$/);
-      if (!match) continue;
-      items.push({
-        time: match[1],
-        text: match[2].replace(/\*\*/g, "").trim(),
-      });
-    }
-    return items;
-  }
-
-  function parseTimestamp(value) {
-    const parts = String(value || "")
-      .trim()
-      .split(":")
-      .map((part) => Number(part));
-    if (parts.some((part) => Number.isNaN(part))) return 0;
-    if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
-    if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
-    return 0;
+      .slice(0, 8);
   }
 
   async function loadCss() {
     try {
-      const response = await chrome.runtime.sendMessage({ type: "GET_PANEL_CSS" });
+      const response = await sendRuntimeMessage({ type: "GET_PANEL_CSS" });
       if (response?.ok && response.css) return response.css;
     } catch {
       // 아래 최소 스타일로 표시합니다.

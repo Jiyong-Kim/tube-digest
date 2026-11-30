@@ -63,6 +63,7 @@
       cueCount: cleaned.length,
       truncated: fitted.truncated,
       transcript: fitted.text,
+      script: serialize(cleaned),
     };
   }
 
